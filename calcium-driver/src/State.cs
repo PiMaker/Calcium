@@ -45,6 +45,8 @@ public class State
     public float SpeedFactor => Speed / 100f;
     public volatile bool CalibrateScale = false;
     public bool MinimizeOnStartup = false;
+    public bool MinimizeToTray { get; private set; }
+    readonly Lock _settingsGate = new();
 
     // connected devices and their properties
     public readonly ConcurrentDictionary<uint, Device> Devices = new();
@@ -73,21 +75,56 @@ public class State
 
     public void WriteToDisk()
     {
-        var offset = ActiveOffset.Value;
-        var path = Path.Combine(Utilities.GetDataPath(), "settings.ini");
-        var ini =
-            $"TargetSerialNumber = {ActiveTrackerSerial ?? ""}{Environment.NewLine}" +
-            $"ActiveOffset = {Utilities.SerializeMatrix(offset)}{Environment.NewLine}" +
-            $"GravityAligned = {GravityAligned}{Environment.NewLine}" +
-            $"MinimizeOnStartup = {MinimizeOnStartup}{Environment.NewLine}" +
-            $"Speed = {Speed}{Environment.NewLine}" +
-            $"CalibrateScale = {CalibrateScale}";
-        File.WriteAllText(path, ini);
-        Utilities.Log($"Wrote settings to disk at {path}");
+        lock (_settingsGate)
+        {
+            var offset = ActiveOffset.Value;
+            var path = Path.Combine(Utilities.GetDataPath(), "settings.ini");
+            var ini =
+                $"TargetSerialNumber = {ActiveTrackerSerial ?? ""}{Environment.NewLine}" +
+                $"ActiveOffset = {Utilities.SerializeMatrix(offset)}{Environment.NewLine}" +
+                $"GravityAligned = {GravityAligned}{Environment.NewLine}" +
+                $"MinimizeOnStartup = {MinimizeOnStartup}{Environment.NewLine}" +
+                $"Speed = {Speed}{Environment.NewLine}" +
+                $"CalibrateScale = {CalibrateScale}{Environment.NewLine}" +
+                $"MinimizeToTray = {MinimizeToTray}";
+            WriteSettingsFile(path, ini);
+            Utilities.Log($"Wrote settings to disk at {path}");
+        }
+    }
+
+    public void SaveMinimizeToTray(bool enabled)
+    {
+        lock (_settingsGate)
+        {
+            var path = Path.Combine(Utilities.GetDataPath(), "settings.ini");
+            // Toggling the tray during calibration should preserve the last saved offset.
+            var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : [];
+            var index = lines.FindLastIndex(line => line.Split('=', 2)[0].Trim() == nameof(MinimizeToTray));
+            var setting = $"MinimizeToTray = {enabled}";
+            if (index >= 0) lines[index] = setting;
+            else lines.Add(setting);
+            WriteSettingsFile(path, string.Join(Environment.NewLine, lines));
+            MinimizeToTray = enabled;
+        }
+    }
+
+    static void WriteSettingsFile(string path, string contents)
+    {
+        var temporary = path + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, contents);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 
     public void ReadFromDisk()
     {
+        MinimizeToTray = false;
         var path = Path.Combine(Utilities.GetDataPath(), "settings.ini");
         try
         {
@@ -105,6 +142,7 @@ public class State
                 if (key == "ActiveOffset") ActiveOffset.Set(Utilities.DeserializeMatrix(value).GetValueOrDefault(Matrix4x4.Identity));
                 if (key == "GravityAligned") GravityAligned = bool.Parse(value);
                 if (key == "MinimizeOnStartup") MinimizeOnStartup = bool.Parse(value);
+                if (key == nameof(MinimizeToTray) && bool.TryParse(value, out var tray)) MinimizeToTray = tray;
                 if (key == "Speed") Speed = int.Parse(value);
                 if (key == "CalibrateScale") CalibrateScale = bool.Parse(value);
 

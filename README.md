@@ -53,7 +53,8 @@ To uninstall, run the installer and click "Uninstall". The button will be disabl
     - Move about in your playspace gently to finish, while tilting your head.
     - Watch the progress counter. If it stalls, you may be moving or rotating too quickly!
     - I find it useful to hold a controller or other tracker in your hand as you go. It will give you an immediate visual indicator of the calibration quality, and what improves it. Note that jitter is expected at this stage, it will smooth itself out after the calibration step!
-- Once you hear the Ding, calibration is complete! You can now set the "Minimize on Startup" toggle and forget about the control panel forever*!
+- Once you hear the Ding, calibration is complete! You can now set "Minimize on Startup" or "Minimize to tray" and forget about the control panel forever*!
+- With "Minimize to tray" checked, the minimize button sends Calcium to the Windows notification area. Calcium also starts there when SteamVR launches. Left-click the Calcium icon once to restore the control panel. Right-click it to see the calibration status, calibrate, or quit. Turn tray mode off in the control panel to use "Minimize on Startup" again.
 
 \* Note: A calibration will last for as long the offset between your tracker and the headset remains constant. In other words: _As long as the tracker doesn't move, your calibration will remain exact._ This includes moving lighthouses or moving to a different playspace! If you move your tracker, simply repeat the calibration guide.
 

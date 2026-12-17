@@ -23,7 +23,6 @@ public class Frontend : IDisposable
 
     readonly TextBuffer _rowBuffer = new(512);
     KeyValuePair<uint, Device>[] _deviceSnapshot = [];
-    int _deviceSnapshotCount;
     DateTimeOffset? _lastSpeedChange;
     volatile float _lastCalibrationProgress;
     volatile bool _playDing;
@@ -61,7 +60,7 @@ public class Frontend : IDisposable
                 _closeConfirmed || window.MessageBox("Close Calcium",
                     "Closing this window stops tracking correction until you restart SteamVR.",
                     icon, MessageBoxIcon.Question);
-            using var tray = new TrayIcon(window.Hwnd, icon.SmallHandle, GetTrayStatus, Calibrate);
+            using var tray = new TrayIcon(window, icon.SmallHandle, GetTrayStatus, Calibrate);
 
             var layout = new VerticalLayout { Width = BaseLayout.Fill, Height = BaseLayout.Fill, Margin = new Margin(8, 8) };
             window.Children.Add(layout);
@@ -226,7 +225,6 @@ public class Frontend : IDisposable
                 return; // failed to collect devices, try again next loop
 
             var i = 1;
-            Device activeDevice = null;
             var activeSerial = State.Current.ActiveTrackerSerial;
             foreach ((var _, var dev) in _deviceSnapshot.AsSpan(0, deviceCount))
             {
@@ -244,10 +242,7 @@ public class Frontend : IDisposable
                 // check if we select this entry
                 // if none are found but activeSerial is set we will not select any entry until the stored tracked appears
                 if (activeSerial == dev.SerialNumber)
-                {
-                    activeDevice = dev;
                     _deviceList.SelectedIndex = i;
-                }
 
                 i++;
             }
@@ -259,7 +254,7 @@ public class Frontend : IDisposable
             for (var j = _deviceList.Items.Count - 1; j >= i; j--)
                 _deviceList.Items.Remove(_deviceList.Items[j]);
 
-            UpdateCalibrationDisplay(activeSerial, GetCalibrationStatus(activeSerial, activeDevice));
+            UpdateCalibrationDisplay(activeSerial, GetCalibrationStatus(activeSerial));
 
             // write speed to disk after a delay
             if (_lastSpeedChange.HasValue && (DateTimeOffset.UtcNow - _lastSpeedChange.Value).TotalSeconds > 3)
@@ -280,25 +275,24 @@ public class Frontend : IDisposable
     static bool IsSelectableDevice(Device device) =>
         device?.DeviceClass is OpenVr.DeviceClassController or OpenVr.DeviceClassGenericTracker;
 
-    static CalibrationStatus GetCalibrationStatus(string serial, Device device)
+    static CalibrationStatus GetCalibrationStatus(string serial)
     {
         if (string.IsNullOrEmpty(serial)) return CalibrationStatus.NoTrackerSelected;
-        var trackingSpace = State.Current.ActiveTrackingSpace;
-        if (device == null || device.IsKnownHandTracking || string.IsNullOrEmpty(trackingSpace) || device.TrackingSpace != trackingSpace)
-            return CalibrationStatus.WaitingForTracker;
-        if (State.Current.Calibrating) return CalibrationStatus.Calibrating;
-        return State.Current.ActiveOffset.Value.IsIdentity ? CalibrationStatus.CalibrationNeeded : CalibrationStatus.Calibrated;
-    }
 
-    static CalibrationStatus GetCurrentCalibrationStatus(out string serial)
-    {
-        serial = State.Current.ActiveTrackerSerial;
-        if (!string.IsNullOrEmpty(serial))
-            foreach (var (_, device) in State.Current.Devices)
-                if (device.SerialNumber == serial && IsSelectableDevice(device))
-                    return GetCalibrationStatus(serial, device);
+        var state = State.Current;
+        var trackingSpace = state.ActiveTrackingSpace;
+        if (string.IsNullOrEmpty(trackingSpace)) return CalibrationStatus.WaitingForTracker;
+        foreach (var (_, device) in state.Devices)
+        {
+            if (device.SerialNumber != serial || device.TrackingSpace != trackingSpace ||
+                !IsSelectableDevice(device) || device.IsKnownHandTracking)
+                continue;
 
-        return GetCalibrationStatus(serial, null);
+            if (state.Calibrating) return CalibrationStatus.Calibrating;
+            return state.ActiveOffset.Value.IsIdentity ? CalibrationStatus.CalibrationNeeded : CalibrationStatus.Calibrated;
+        }
+
+        return CalibrationStatus.WaitingForTracker;
     }
 
     static bool CanCalibrate(CalibrationStatus status) =>
@@ -306,7 +300,7 @@ public class Frontend : IDisposable
 
     (string Text, bool CanCalibrate) GetTrayStatus()
     {
-        var status = GetCurrentCalibrationStatus(out _);
+        var status = GetCalibrationStatus(State.Current.ActiveTrackerSerial);
         var text = status switch
         {
             CalibrationStatus.NoTrackerSelected => "No tracker selected",
@@ -346,8 +340,6 @@ public class Frontend : IDisposable
         var deviceCount = State.Current.Devices.Count;
         if (_deviceSnapshot.Length < deviceCount)
             _deviceSnapshot = new KeyValuePair<uint, Device>[deviceCount];
-        else
-            Array.Clear(_deviceSnapshot);
 
         try
         {
@@ -360,9 +352,6 @@ public class Frontend : IDisposable
             return -1;
         }
 
-        // CopyTo can fill fewer slots if devices disconnect after Count was read.
-        while (deviceCount > 0 && _deviceSnapshot[deviceCount - 1].Value == null) deviceCount--;
-
         // alloc-free basic insertion sort
         int i, j;
         for (i = 1; i < deviceCount; i++)
@@ -373,7 +362,7 @@ public class Frontend : IDisposable
             _deviceSnapshot[j + 1] = cmp;
         }
 
-        return _deviceSnapshotCount = deviceCount;
+        return deviceCount;
     }
 
     static void BuildDeviceRow(Device d, TextBuffer b)
@@ -450,7 +439,7 @@ public class Frontend : IDisposable
         }
         
         var iter = 1;
-        foreach (var (_, dev) in _deviceSnapshot.AsSpan(0, _deviceSnapshotCount))
+        foreach (var (_, dev) in _deviceSnapshot)
         {
             if (!IsSelectableDevice(dev))
                 continue;
@@ -471,7 +460,8 @@ public class Frontend : IDisposable
 
     void Calibrate()
     {
-        if (!CanCalibrate(GetCurrentCalibrationStatus(out var serial))) return;
+        var serial = State.Current.ActiveTrackerSerial;
+        if (!CanCalibrate(GetCalibrationStatus(serial))) return;
         _lastCalibrationProgress = 0;
         State.Current.Calibrating = true;
         UpdateCalibrationDisplay(serial, CalibrationStatus.Calibrating);

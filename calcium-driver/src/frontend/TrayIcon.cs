@@ -5,7 +5,6 @@ internal sealed unsafe partial class TrayIcon : IDisposable
 {
     const uint IconId = 1;
     const uint TrayMessage = 0x8001; // WM_APP + 1
-    const uint WM_NCDESTROY = 0x0082;
     const uint WM_SYSCOMMAND = 0x0112;
     const uint WM_CONTEXTMENU = 0x007B;
     const uint WM_LBUTTONUP = 0x0202;
@@ -34,16 +33,18 @@ internal sealed unsafe partial class TrayIcon : IDisposable
     const uint CalibrateId = 1;
     const uint QuitId = 2;
 
-    readonly nint _window;
+    static readonly uint TaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
+
+    readonly Window _window;
     readonly nint _icon;
     readonly Func<(string Text, bool CanCalibrate)> _getStatus;
     readonly Action _calibrate;
-    uint _taskbarCreated;
-    GCHandle _self;
     bool _registered;
     bool _menuOpen;
 
-    public TrayIcon(nint window, nint icon, Func<(string Text, bool CanCalibrate)> getStatus, Action calibrate)
+    nint Hwnd => _window.Hwnd;
+
+    public TrayIcon(Window window, nint icon, Func<(string Text, bool CanCalibrate)> getStatus, Action calibrate)
     {
         _window = window;
         _icon = icon;
@@ -51,46 +52,38 @@ internal sealed unsafe partial class TrayIcon : IDisposable
         _calibrate = calibrate;
     }
 
-    bool Attach()
-    {
-        if (_self.IsAllocated) return true;
-        _taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
-        _self = GCHandle.Alloc(this);
-        if (SetWindowSubclass(_window, &WindowProc, IconId, (nuint)GCHandle.ToIntPtr(_self))) return true;
-
-        _self.Free();
-        Utilities.Log("Could not attach the tray icon to the Calcium window.");
-        return false;
-    }
-
     public void SetEnabled(bool enabled)
     {
         if (!enabled)
+        {
             Dispose();
-        else if ((!Attach() || !RegisterIcon()) && !IsWindowVisible(_window))
-            RestoreWindow();
+            return;
+        }
+
+        _window.OnNativeMessage = HandleWindowMessage;
+        if (!RegisterIcon() && !IsWindowVisible(Hwnd)) RestoreWindow();
     }
 
     bool TryHideWindow()
     {
         if (!RegisterIcon()) return false;
-        if (IsWindowVisible(_window))
-            NativeBindings.ShowWindow(_window, SW_HIDE);
+        if (IsWindowVisible(Hwnd))
+            NativeBindings.ShowWindow(Hwnd, SW_HIDE);
         return true;
     }
 
     void RestoreWindow()
     {
-        if (!IsWindowVisible(_window) || NativeBindings.IsIconic(_window))
+        if (!IsWindowVisible(Hwnd) || NativeBindings.IsIconic(Hwnd))
         {
             // The host's startup flags can override its first ShowWindow call.
-            NativeBindings.ShowWindow(_window, NativeBindings.SW_RESTORE);
-            NativeBindings.ShowWindow(_window, NativeBindings.SW_RESTORE);
+            _window.State = Window.WindowState.Normal;
+            _window.State = Window.WindowState.Normal;
         }
-        SetForegroundWindow(_window);
+        SetForegroundWindow(Hwnd);
     }
 
-    NotifyIconData IconData() => new() { Size = (uint)sizeof(NotifyIconData), Window = _window, Id = IconId };
+    NotifyIconData IconData() => new() { Size = (uint)sizeof(NotifyIconData), Window = Hwnd, Id = IconId };
 
     bool RegisterIcon()
     {
@@ -146,7 +139,7 @@ internal sealed unsafe partial class TrayIcon : IDisposable
                 return;
 
             uint flags = TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD;
-            var id = new NotifyIconIdentifier { Size = (uint)sizeof(NotifyIconIdentifier), Window = _window, Id = IconId };
+            var id = new NotifyIconIdentifier { Size = (uint)sizeof(NotifyIconIdentifier), Window = Hwnd, Id = IconId };
             int x, y;
             if (Shell_NotifyIconGetRect(&id, out var rect) >= 0)
             {
@@ -161,16 +154,16 @@ internal sealed unsafe partial class TrayIcon : IDisposable
                 y = cursor.Y;
             }
 
-            SetForegroundWindow(_window);
+            SetForegroundWindow(Hwnd);
             _menuOpen = true;
-            command = TrackPopupMenu(menu, flags, x, y, 0, _window, 0);
+            command = TrackPopupMenu(menu, flags, x, y, 0, Hwnd, 0);
         }
         finally
         {
             _menuOpen = false;
             DestroyMenu(menu);
             // Let Windows switch back to the owner so the next tray menu opens normally.
-            if (_self.IsAllocated) NativeBindings.PostMessageW(_window, 0, 0, 0); // WM_NULL
+            if (_registered) NativeBindings.PostMessageW(Hwnd, 0, 0, 0); // WM_NULL
         }
 
         if (!_registered) return; // the window can close inside the native menu loop
@@ -182,7 +175,7 @@ internal sealed unsafe partial class TrayIcon : IDisposable
                 break;
             case QuitId:
                 RestoreWindow();
-                NativeBindings.PostMessageW(_window, NativeBindings.WM_CLOSE, 0, 0);
+                NativeBindings.PostMessageW(Hwnd, NativeBindings.WM_CLOSE, 0, 0);
                 break;
             default:
                 var data = IconData();
@@ -191,62 +184,48 @@ internal sealed unsafe partial class TrayIcon : IDisposable
         }
     }
 
-    bool HandleMessage(uint message, nuint wParam, nint lParam)
+    bool HandleWindowMessage(uint message, nint wParam, nint lParam)
     {
-        if (message == TrayMessage && _registered && ((nuint)lParam >> 16 & 0xFFFF) == IconId)
-        {
-            switch ((uint)lParam & 0xFFFF)
-            {
-                case WM_LBUTTONUP:
-                case NIN_SELECT:
-                case NIN_KEYSELECT:
-                    RestoreWindow();
-                    break;
-                case WM_CONTEXTMENU:
-                    ShowMenu();
-                    break;
-            }
-            return true;
-        }
-
-        if (message == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_MINIMIZE)
-            return TryHideWindow();
-
-        if (message == _taskbarCreated && _taskbarCreated != 0)
-        {
-            if (!RegisterIcon() && !IsWindowVisible(_window)) RestoreWindow();
-        }
-        else if (message == NativeBindings.WM_CLOSE && _menuOpen)
-            EndMenu();
-
-        return false;
-    }
-
-    [UnmanagedCallersOnly]
-    static nint WindowProc(nint window, uint message, nuint wParam, nint lParam, nuint id, nuint reference)
-    {
-        var tray = (TrayIcon)GCHandle.FromIntPtr((nint)reference).Target;
         try
         {
-            if (message == WM_NCDESTROY)
-                tray.Dispose();
-            else if (tray.HandleMessage(message, wParam, lParam))
-                return 0;
+            if (message == TrayMessage && _registered && ((nuint)lParam >> 16 & 0xFFFF) == IconId)
+            {
+                switch ((uint)lParam & 0xFFFF)
+                {
+                    case WM_LBUTTONUP:
+                    case NIN_SELECT:
+                    case NIN_KEYSELECT:
+                        RestoreWindow();
+                        break;
+                    case WM_CONTEXTMENU:
+                        ShowMenu();
+                        break;
+                }
+                return true;
+            }
+
+            if (message == WM_SYSCOMMAND && ((uint)wParam & 0xFFF0) == SC_MINIMIZE)
+                return TryHideWindow();
+
+            if (message == NativeBindings.WM_DESTROY)
+                Dispose();
+            else if (message == NativeBindings.WM_CLOSE && _menuOpen)
+                EndMenu();
+            else if (message == TaskbarCreated && TaskbarCreated != 0 && !RegisterIcon() && !IsWindowVisible(Hwnd))
+                RestoreWindow();
         }
         catch (Exception ex)
         {
             Utilities.Log($"Calcium tray error: {ex.Message}");
         }
-        return DefSubclassProc(window, message, wParam, lParam);
+        return false;
     }
 
     public void Dispose()
     {
+        _window.OnNativeMessage = null;
         if (_menuOpen) EndMenu();
         RemoveIcon();
-        if (!_self.IsAllocated) return;
-        RemoveWindowSubclass(_window, &WindowProc, IconId);
-        _self.Free();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -287,17 +266,6 @@ internal sealed unsafe partial class TrayIcon : IDisposable
 
     [LibraryImport("shell32.dll")]
     private static partial int Shell_NotifyIconGetRect(NotifyIconIdentifier* id, out RECT rect);
-
-    [LibraryImport("comctl32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetWindowSubclass(nint window, delegate* unmanaged<nint, uint, nuint, nint, nuint, nuint, nint> callback, nuint id, nuint reference);
-
-    [LibraryImport("comctl32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool RemoveWindowSubclass(nint window, delegate* unmanaged<nint, uint, nuint, nint, nuint, nuint, nint> callback, nuint id);
-
-    [LibraryImport("comctl32.dll")]
-    private static partial nint DefSubclassProc(nint window, uint message, nuint wParam, nint lParam);
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint RegisterWindowMessageW(string message);

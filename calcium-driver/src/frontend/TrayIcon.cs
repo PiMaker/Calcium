@@ -67,14 +67,13 @@ internal sealed unsafe partial class TrayIcon : IDisposable
     {
         if (!enabled)
             Dispose();
-        else if (!Attach() || !TryHideWindow())
+        else if ((!Attach() || !RegisterIcon()) && !IsWindowVisible(_window))
             RestoreWindow();
     }
 
     bool TryHideWindow()
     {
         if (!RegisterIcon()) return false;
-        // A newly created hidden window does not need a ShowWindow call at all.
         if (IsWindowVisible(_window))
             NativeBindings.ShowWindow(_window, SW_HIDE);
         return true;

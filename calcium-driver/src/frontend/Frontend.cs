@@ -23,6 +23,7 @@ public class Frontend : IDisposable
 
     readonly TextBuffer _rowBuffer = new(512);
     KeyValuePair<uint, Device>[] _deviceSnapshot = [];
+    int _deviceSnapshotCount;
     DateTimeOffset? _lastSpeedChange;
     volatile float _lastCalibrationProgress;
     volatile bool _playDing;
@@ -98,7 +99,8 @@ public class Frontend : IDisposable
 
             void UpdateStartupOption()
             {
-                startupOption.Disabled = startupLabel.Disabled = state.MinimizeToTray;
+                startupOption.Disabled = state.MinimizeToTray;
+                startupLabel.Disabled = state.MinimizeToTray;
                 startupLabel.Foreground = state.MinimizeToTray ? MutedColor : ForegroundColor;
                 NativeBindings.InvalidateRect(startupLabel.Hwnd, 0, true);
             }
@@ -276,13 +278,13 @@ public class Frontend : IDisposable
     }
 
     static bool IsSelectableDevice(Device device) =>
-        device.DeviceClass is OpenVr.DeviceClassController or OpenVr.DeviceClassGenericTracker;
+        device?.DeviceClass is OpenVr.DeviceClassController or OpenVr.DeviceClassGenericTracker;
 
     static CalibrationStatus GetCalibrationStatus(string serial, Device device)
     {
         if (string.IsNullOrEmpty(serial)) return CalibrationStatus.NoTrackerSelected;
         var trackingSpace = State.Current.ActiveTrackingSpace;
-        if (device == null || string.IsNullOrEmpty(trackingSpace) || device.TrackingSpace != trackingSpace)
+        if (device == null || device.IsKnownHandTracking || string.IsNullOrEmpty(trackingSpace) || device.TrackingSpace != trackingSpace)
             return CalibrationStatus.WaitingForTracker;
         if (State.Current.Calibrating) return CalibrationStatus.Calibrating;
         return State.Current.ActiveOffset.Value.IsIdentity ? CalibrationStatus.CalibrationNeeded : CalibrationStatus.Calibrated;
@@ -344,6 +346,8 @@ public class Frontend : IDisposable
         var deviceCount = State.Current.Devices.Count;
         if (_deviceSnapshot.Length < deviceCount)
             _deviceSnapshot = new KeyValuePair<uint, Device>[deviceCount];
+        else
+            Array.Clear(_deviceSnapshot);
 
         try
         {
@@ -356,6 +360,9 @@ public class Frontend : IDisposable
             return -1;
         }
 
+        // CopyTo can fill fewer slots if devices disconnect after Count was read.
+        while (deviceCount > 0 && _deviceSnapshot[deviceCount - 1].Value == null) deviceCount--;
+
         // alloc-free basic insertion sort
         int i, j;
         for (i = 1; i < deviceCount; i++)
@@ -366,7 +373,7 @@ public class Frontend : IDisposable
             _deviceSnapshot[j + 1] = cmp;
         }
 
-        return deviceCount;
+        return _deviceSnapshotCount = deviceCount;
     }
 
     static void BuildDeviceRow(Device d, TextBuffer b)
@@ -443,7 +450,7 @@ public class Frontend : IDisposable
         }
         
         var iter = 1;
-        foreach ((var _, var dev) in _deviceSnapshot)
+        foreach (var (_, dev) in _deviceSnapshot.AsSpan(0, _deviceSnapshotCount))
         {
             if (!IsSelectableDevice(dev))
                 continue;

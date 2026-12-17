@@ -15,6 +15,7 @@ internal sealed unsafe partial class TrayIcon : IDisposable
     const int SW_HIDE = 0;
 
     const uint NIM_ADD = 0;
+    const uint NIM_MODIFY = 1;
     const uint NIM_DELETE = 2;
     const uint NIM_SETFOCUS = 3;
     const uint NIM_SETVERSION = 4;
@@ -37,9 +38,8 @@ internal sealed unsafe partial class TrayIcon : IDisposable
     readonly nint _icon;
     readonly Func<(string Text, bool CanCalibrate)> _getStatus;
     readonly Action _calibrate;
-    readonly uint _taskbarCreated;
+    uint _taskbarCreated;
     GCHandle _self;
-    bool _enabled;
     bool _registered;
     bool _menuOpen;
 
@@ -49,21 +49,25 @@ internal sealed unsafe partial class TrayIcon : IDisposable
         _icon = icon;
         _getStatus = getStatus;
         _calibrate = calibrate;
+    }
+
+    bool Attach()
+    {
+        if (_self.IsAllocated) return true;
         _taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
         _self = GCHandle.Alloc(this);
-        if (!SetWindowSubclass(window, &WindowProc, IconId, (nuint)GCHandle.ToIntPtr(_self)))
-        {
-            _self.Free();
-            Utilities.Log("Could not attach the tray icon to the Calcium window.");
-        }
+        if (SetWindowSubclass(_window, &WindowProc, IconId, (nuint)GCHandle.ToIntPtr(_self))) return true;
+
+        _self.Free();
+        Utilities.Log("Could not attach the tray icon to the Calcium window.");
+        return false;
     }
 
     public void SetEnabled(bool enabled)
     {
-        _enabled = enabled;
         if (!enabled)
-            RemoveIcon();
-        else if (!TryHideWindow())
+            Dispose();
+        else if (!Attach() || !TryHideWindow())
             RestoreWindow();
     }
 
@@ -91,19 +95,25 @@ internal sealed unsafe partial class TrayIcon : IDisposable
 
     bool RegisterIcon()
     {
-        if (_registered) return true;
-        if (!_self.IsAllocated || _icon == 0) return false;
+        if (_icon == 0) return false;
 
         var data = IconData();
         data.Flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.Callback = TrayMessage;
         data.Icon = _icon;
         "Calcium".AsSpan().CopyTo(new Span<char>(data.Tooltip, 128));
+        // Explorer can drop its registration before the TaskbarCreated broadcast reaches us.
+        if (_registered && Shell_NotifyIconW(NIM_MODIFY, &data)) return true;
+
+        _registered = false;
         if (Shell_NotifyIconW(NIM_ADD, &data))
         {
             data.Version = NOTIFYICON_VERSION_4;
             if (Shell_NotifyIconW(NIM_SETVERSION, &data))
-                return _registered = true;
+            {
+                _registered = true;
+                return true;
+            }
 
             Shell_NotifyIconW(NIM_DELETE, &data);
         }
@@ -200,12 +210,11 @@ internal sealed unsafe partial class TrayIcon : IDisposable
             return true;
         }
 
-        if (message == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_MINIMIZE && _enabled)
+        if (message == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_MINIMIZE)
             return TryHideWindow();
 
-        if (message == _taskbarCreated && _taskbarCreated != 0 && _enabled)
+        if (message == _taskbarCreated && _taskbarCreated != 0)
         {
-            RemoveIcon();
             if (!RegisterIcon() && !IsWindowVisible(_window)) RestoreWindow();
         }
         else if (message == NativeBindings.WM_CLOSE && _menuOpen)
@@ -234,6 +243,7 @@ internal sealed unsafe partial class TrayIcon : IDisposable
 
     public void Dispose()
     {
+        if (_menuOpen) EndMenu();
         RemoveIcon();
         if (!_self.IsAllocated) return;
         RemoveWindowSubclass(_window, &WindowProc, IconId);

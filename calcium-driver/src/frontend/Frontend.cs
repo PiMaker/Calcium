@@ -7,6 +7,7 @@ public class Frontend : IDisposable
     static readonly Color BackgroundColor = Color.FromArgb(255, 48, 48, 48);
     static readonly Color ElementColor = Color.FromArgb(255, 64, 64, 64);
     static readonly Color ForegroundColor = Color.White;
+    static readonly Color MutedColor = Color.FromArgb(160, 160, 160);
 
     readonly Thread _thread;
     readonly ManualResetEventSlim _windowCreated = new(false, 0);
@@ -16,7 +17,6 @@ public class Frontend : IDisposable
     ListBox _deviceList;
     Label _helpText;
     Button _calibrateButton;
-    Checkbox _minimizeOnStartup;
     Label _speedLabel;
     Slider _speedSlider;
     Label _versionLabel;
@@ -24,8 +24,10 @@ public class Frontend : IDisposable
     readonly TextBuffer _rowBuffer = new(512);
     KeyValuePair<uint, Device>[] _deviceSnapshot = [];
     DateTimeOffset? _lastSpeedChange;
-    float _lastCalibrationProgress;
-    bool _playDing;
+    volatile float _lastCalibrationProgress;
+    volatile bool _playDing;
+
+    enum CalibrationStatus { NoTrackerSelected, WaitingForTracker, Calibrating, CalibrationNeeded, Calibrated }
 
     public Frontend()
     {
@@ -47,7 +49,8 @@ public class Frontend : IDisposable
             using var fontSmall = new Font("Segoe UI", 9f);
             using var fontMono = new Font("Consolas", 15f);
 
-            var window = new Window("Calcium", 718, 442, fontUI, icon)
+            var state = State.Current;
+            var window = new Window("Calcium", 718, 442, fontUI, icon, initiallyVisible: !state.MinimizeToTray)
             {
                 CanMaximize = false,
                 CanResize = false,
@@ -57,6 +60,7 @@ public class Frontend : IDisposable
                 _closeConfirmed || window.MessageBox("Close Calcium",
                     "Closing this window stops tracking correction until you restart SteamVR.",
                     icon, MessageBoxIcon.Question);
+            using var tray = new TrayIcon(window.Hwnd, icon.SmallHandle, GetTrayStatus, Calibrate);
 
             var layout = new VerticalLayout { Width = BaseLayout.Fill, Height = BaseLayout.Fill, Margin = new Margin(8, 8) };
             window.Children.Add(layout);
@@ -88,30 +92,40 @@ public class Frontend : IDisposable
             _calibrateButton.OnClick += _ => Calibrate();
             buttons.Children.Add(_calibrateButton);
 
-            _minimizeOnStartup = new Checkbox()
+            var (startupOption, startupLabel) = AddCheckbox(buttons, "Minimize on Startup", 160, state.MinimizeOnStartup);
+            startupOption.OnCheckedChanged += (_, on) => SetMinimizeOnStartup(on);
+            var (trayOption, _) = AddCheckbox(buttons, "Minimize to tray", 130, state.MinimizeToTray);
+
+            void UpdateStartupOption()
             {
-                Width = 20,
-                Height = 40,
-                Foreground = ForegroundColor,
-                Margin = new Margin(6, 0, -4, 0),
-            };
-            var minimizeLabel = new Label("Minimize on Startup", centerVertically: true)
+                startupOption.Disabled = startupLabel.Disabled = state.MinimizeToTray;
+                startupLabel.Foreground = state.MinimizeToTray ? MutedColor : ForegroundColor;
+                NativeBindings.InvalidateRect(startupLabel.Hwnd, 0, true);
+            }
+
+            UpdateStartupOption();
+            trayOption.OnCheckedChanged += (_, on) =>
             {
-                Width = BaseLayout.Fill,
-                Height = 37,
-                Foreground = ForegroundColor,
+                try
+                {
+                    state.SaveMinimizeToTray(on);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    trayOption.Checked = state.MinimizeToTray;
+                    Utilities.Log($"Could not save the tray setting: {ex.Message}");
+                    window.MessageBox("Calcium", "Could not save the tray setting.", icon, MessageBoxIcon.Warning, canCancel: false);
+                    return;
+                }
+                UpdateStartupOption();
+                tray.SetEnabled(on);
             };
-            buttons.Children.Add(_minimizeOnStartup);
-            buttons.Children.Add(minimizeLabel);
-            _minimizeOnStartup.Checked = State.Current.MinimizeOnStartup;
-            _minimizeOnStartup.OnCheckedChanged += (_, on) => SetMinimizeOnStartup(on);
-            minimizeLabel.OnClick += _ => { _minimizeOnStartup.Checked = !_minimizeOnStartup.Checked; SetMinimizeOnStartup(_minimizeOnStartup.Checked); };
 
             _versionLabel = new Label("v" + CalciumVersion.Version, Alignment.Right, centerVertically: true)
             {
                 Width = BaseLayout.Fill,
                 Height = 40,
-                Foreground = Color.FromArgb(160, 160, 160),
+                Foreground = MutedColor,
                 Margin = new Margin(horizontal: 8),
             };
             buttons.Children.Add(_versionLabel);
@@ -135,8 +149,6 @@ public class Frontend : IDisposable
             layout.Children.Add(speedLayout);
 
             window.Arrange(); // run layout pass once
-            _window = window;
-            _windowCreated.Set();
 
             _speedSlider.Min = 1;
             _speedSlider.Max = 200;
@@ -147,13 +159,16 @@ public class Frontend : IDisposable
 
             Application.ScheduleTimer(RefreshDevices, 250);
             RefreshDevices();
-            if (State.Current.MinimizeOnStartup)
+            if (state.MinimizeToTray)
+                tray.SetEnabled(true);
+            else if (state.MinimizeOnStartup)
                 window.State = Window.WindowState.Minimized;
 
+            _window = window;
+            _windowCreated.Set();
             Utilities.Log("Starting frontend event loop");
             Application.RunEventLoop(); // blocks until the window closes
             State.Current.ActiveTrackerSerial = null; // UI closed: disable tracking
-            _window = null;
         }
         catch (Exception ex)
         {
@@ -161,8 +176,37 @@ public class Frontend : IDisposable
         }
         finally
         {
+            State.Current.OnCalibrationComplete -= DispatchDing;
+            State.Current.OnCalibrationProgress -= ReportCalibrationProgress;
+            _window = null;
             _windowCreated.Set(); // release Dispose even if startup failed
         }
+    }
+
+    static (Checkbox Box, Label Label) AddCheckbox(HorizontalLayout row, string text, int labelWidth, bool isChecked)
+    {
+        var checkbox = new Checkbox
+        {
+            Width = 20,
+            Height = 40,
+            Foreground = ForegroundColor,
+            Margin = new Margin(6, 0, -4, 0),
+        };
+        var label = new Label(text, centerVertically: true)
+        {
+            Width = labelWidth,
+            Height = 37,
+            Foreground = ForegroundColor,
+        };
+        row.Children.Add(checkbox);
+        row.Children.Add(label);
+        checkbox.Checked = isChecked;
+        label.OnClick += _ =>
+        {
+            checkbox.Checked = !checkbox.Checked;
+            checkbox.OnCheckedChanged?.Invoke(checkbox, checkbox.Checked);
+        };
+        return (checkbox, label);
     }
 
     void RefreshDevices()
@@ -180,12 +224,11 @@ public class Frontend : IDisposable
                 return; // failed to collect devices, try again next loop
 
             var i = 1;
-            var foundActive = false;
+            Device activeDevice = null;
             var activeSerial = State.Current.ActiveTrackerSerial;
-            var activeTrackingSpace = State.Current.ActiveTrackingSpace;
             foreach ((var _, var dev) in _deviceSnapshot.AsSpan(0, deviceCount))
             {
-                if (dev.DeviceClass is not OpenVr.DeviceClassController and not OpenVr.DeviceClassGenericTracker)
+                if (!IsSelectableDevice(dev))
                     continue;
 
                 _rowBuffer.Clear();
@@ -200,7 +243,7 @@ public class Frontend : IDisposable
                 // if none are found but activeSerial is set we will not select any entry until the stored tracked appears
                 if (activeSerial == dev.SerialNumber)
                 {
-                    foundActive = true;
+                    activeDevice = dev;
                     _deviceList.SelectedIndex = i;
                 }
 
@@ -208,41 +251,13 @@ public class Frontend : IDisposable
             }
 
             // not found and not saved, select "Disabled" entry
-            if (!foundActive && string.IsNullOrEmpty(activeSerial))
+            if (string.IsNullOrEmpty(activeSerial))
                 _deviceList.SelectedIndex = 0;
 
             for (var j = _deviceList.Items.Count - 1; j >= i; j--)
                 _deviceList.Items.Remove(_deviceList.Items[j]);
 
-            // calibration logic
-            var calibrating = State.Current.Calibrating;
-            var hasCalibration = !State.Current.ActiveOffset.Value.IsIdentity;
-            _calibrateButton.Disabled = string.IsNullOrEmpty(activeSerial) || string.IsNullOrEmpty(activeTrackingSpace) || calibrating;
-
-            // set help text based on current app status
-            if (!foundActive && !string.IsNullOrEmpty(activeSerial))
-            {
-                _helpText.SetText($"Waiting on tracker saved by serial number ({activeSerial}). Make sure it's tracking! ⌛");
-            }
-            else if (string.IsNullOrEmpty(activeSerial))
-            {
-                _helpText.SetText($"Select the device that you have attached to your headset in the list above. 🔍");
-            }
-            else if (calibrating)
-            {
-                _helpText.SetText($"Calibration progress: {_lastCalibrationProgress:P1} Slowly move your head along all axes! 🔃");
-            }
-            else if (!string.IsNullOrEmpty(activeSerial))
-            {
-                if (!hasCalibration)
-                    _helpText.SetText($"Click 'Calibrate' and follow the instructions to perform the one-time setup. ⚙️");
-                else
-                    _helpText.SetText($"Calibration found for {activeSerial}. Everything should be working! ✔️");
-            }
-            else
-            {
-                _helpText.SetText($"Unknown state? ⚠️");
-            }
+            UpdateCalibrationDisplay(activeSerial, GetCalibrationStatus(activeSerial, activeDevice));
 
             // write speed to disk after a delay
             if (_lastSpeedChange.HasValue && (DateTimeOffset.UtcNow - _lastSpeedChange.Value).TotalSeconds > 3)
@@ -257,6 +272,70 @@ public class Frontend : IDisposable
         catch (Exception ex)
         {
             Utilities.Log($"An error occurred in the frontend loop: {ex.Message}");
+        }
+    }
+
+    static bool IsSelectableDevice(Device device) =>
+        device.DeviceClass is OpenVr.DeviceClassController or OpenVr.DeviceClassGenericTracker;
+
+    static CalibrationStatus GetCalibrationStatus(string serial, Device device)
+    {
+        if (string.IsNullOrEmpty(serial)) return CalibrationStatus.NoTrackerSelected;
+        var trackingSpace = State.Current.ActiveTrackingSpace;
+        if (device == null || string.IsNullOrEmpty(trackingSpace) || device.TrackingSpace != trackingSpace)
+            return CalibrationStatus.WaitingForTracker;
+        if (State.Current.Calibrating) return CalibrationStatus.Calibrating;
+        return State.Current.ActiveOffset.Value.IsIdentity ? CalibrationStatus.CalibrationNeeded : CalibrationStatus.Calibrated;
+    }
+
+    static CalibrationStatus GetCurrentCalibrationStatus(out string serial)
+    {
+        serial = State.Current.ActiveTrackerSerial;
+        if (!string.IsNullOrEmpty(serial))
+            foreach (var (_, device) in State.Current.Devices)
+                if (device.SerialNumber == serial && IsSelectableDevice(device))
+                    return GetCalibrationStatus(serial, device);
+
+        return GetCalibrationStatus(serial, null);
+    }
+
+    static bool CanCalibrate(CalibrationStatus status) =>
+        status is CalibrationStatus.CalibrationNeeded or CalibrationStatus.Calibrated;
+
+    (string Text, bool CanCalibrate) GetTrayStatus()
+    {
+        var status = GetCurrentCalibrationStatus(out _);
+        var text = status switch
+        {
+            CalibrationStatus.NoTrackerSelected => "No tracker selected",
+            CalibrationStatus.WaitingForTracker => "Waiting for tracker",
+            CalibrationStatus.Calibrating => $"Calibrating {_lastCalibrationProgress * 100:F0}%",
+            CalibrationStatus.CalibrationNeeded => "Calibration needed",
+            _ => "Calibrated",
+        };
+        return (text, CanCalibrate(status));
+    }
+
+    void UpdateCalibrationDisplay(string serial, CalibrationStatus status)
+    {
+        _calibrateButton.Disabled = !CanCalibrate(status);
+        switch (status)
+        {
+            case CalibrationStatus.NoTrackerSelected:
+                _helpText.SetText($"Select the device that you have attached to your headset in the list above. 🔍");
+                break;
+            case CalibrationStatus.WaitingForTracker:
+                _helpText.SetText($"Waiting on tracker saved by serial number ({serial}). Make sure it's tracking! ⌛");
+                break;
+            case CalibrationStatus.Calibrating:
+                _helpText.SetText($"Calibration progress: {_lastCalibrationProgress:P1} Slowly move your head along all axes! 🔃");
+                break;
+            case CalibrationStatus.CalibrationNeeded:
+                _helpText.SetText($"Click 'Calibrate' and follow the instructions to perform the one-time setup. ⚙️");
+                break;
+            case CalibrationStatus.Calibrated:
+                _helpText.SetText($"Calibration found for {serial}. Everything should be working! ✔️");
+                break;
         }
     }
 
@@ -366,7 +445,7 @@ public class Frontend : IDisposable
         var iter = 1;
         foreach ((var _, var dev) in _deviceSnapshot)
         {
-            if (dev.DeviceClass is not OpenVr.DeviceClassController and not OpenVr.DeviceClassGenericTracker)
+            if (!IsSelectableDevice(dev))
                 continue;
 
             if (iter == index)
@@ -383,7 +462,13 @@ public class Frontend : IDisposable
     void ReportCalibrationProgress(float progress) => _lastCalibrationProgress = progress;
     void DispatchDing() => _playDing = true;
 
-    static void Calibrate() => State.Current.Calibrating = true;
+    void Calibrate()
+    {
+        if (!CanCalibrate(GetCurrentCalibrationStatus(out var serial))) return;
+        _lastCalibrationProgress = 0;
+        State.Current.Calibrating = true;
+        UpdateCalibrationDisplay(serial, CalibrationStatus.Calibrating);
+    }
     static void SetMinimizeOnStartup(bool minimize)
     {
         State.Current.MinimizeOnStartup = minimize;
@@ -398,9 +483,6 @@ public class Frontend : IDisposable
 
     public void Dispose()
     {
-        State.Current.OnCalibrationComplete -= DispatchDing;
-        State.Current.OnCalibrationProgress -= ReportCalibrationProgress;
-
         _windowCreated.Wait();
         _closeConfirmed = true; // driver unload: close without confirmation
         if (_window is Window window)
